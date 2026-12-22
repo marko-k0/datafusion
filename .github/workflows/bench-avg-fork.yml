@@ -1,0 +1,136 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fork-only workflow: A/B the avg(Duration) benchmark on one runner.
+# Not intended to be proposed upstream; it exists to produce comparable
+# numbers inside marko-k0/datafusion.
+#
+# Triggered only by pushes to `ci/bench-avg`, so there is no caller-supplied
+# ref: both sides come from this branch's own history. The baseline is the
+# branch's `bench: ...` commit, i.e. "old implementation + new benchmark".
+# Re-run an existing run with `gh run rerun <id>`.
+name: Bench avg duration (fork A/B)
+
+on:
+  push:
+    branches:
+      - ci/bench-avg
+
+concurrency:
+  group: bench-avg-fork
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Share one criterion directory across both checkouts so baselines can be
+  # compared by name (criterion 0.8 honours CRITERION_HOME).
+  CRITERION_HOME: ${{ github.workspace }}/crit
+  FILTER: "avg duration"
+  ROUNDS: "3"
+  WARM_UP: "2"
+  MEASURE: "3"
+
+jobs:
+  ab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout head
+        uses: actions/checkout@v4
+        with:
+          path: head
+          fetch-depth: 0
+
+      - name: Locate baseline commit
+        id: base
+        run: |
+          set -euo pipefail
+          base=$(git -C head log -1 --format=%H --grep='^bench:' )
+          if [ -z "${base:-}" ]; then
+            echo "no 'bench: ...' commit found in history" >&2
+            exit 1
+          fi
+          echo "baseline=$base" >> "$GITHUB_OUTPUT"
+          git -C head log -1 --oneline "$base"
+
+      - name: Checkout baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.base.outputs.baseline }}
+          path: base
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache baseline target dir
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: base -> target
+          prefix-key: v1-bench-base
+
+      - name: Cache head target dir
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: head -> target
+          prefix-key: v1-bench-head
+
+      - name: Build benchmarks (both sides)
+        run: |
+          set -euo pipefail
+          (cd base && cargo bench -p datafusion-functions-aggregate --bench avg --no-run)
+          (cd head && cargo bench -p datafusion-functions-aggregate --bench avg --no-run)
+
+      - name: Install critcmp
+        uses: taiki-e/install-action@v2
+        with:
+          tool: critcmp
+
+      - name: Interleaved ABBA measurement
+        run: |
+          set -euo pipefail
+          run() { # $1 = dir, $2 = baseline name
+            ( cd "$1" && taskset -c 0 cargo bench \
+                -p datafusion-functions-aggregate --bench avg -- "$FILTER" \
+                --warm-up-time "$WARM_UP" --measurement-time "$MEASURE" \
+                --noplot --save-baseline "$2" )
+          }
+          for r in $(seq 1 "$ROUNDS"); do
+            echo "::group::round $r"
+            run base "base${r}a"
+            run head "head${r}a"
+            run head "head${r}b"
+            run base "base${r}b"
+            echo "::endgroup::"
+          done
+
+      - name: Compare and publish
+        run: |
+          set -euo pipefail
+          names=$(for r in $(seq 1 "$ROUNDS"); do echo "base${r}a head${r}a head${r}b base${r}b"; done)
+          base_sha=$(git -C base rev-parse --short HEAD)
+          head_sha=$(git -C head rev-parse --short HEAD)
+          base_sub=$(git -C base log -1 --format=%s)
+          head_sub=$(git -C head log -1 --format=%s)
+          cpu=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')
+          {
+            echo "## avg(Duration) A/B"
+            echo
+            echo "baseline: \`${base_sha}\` (${base_sub:0:60})"
+            echo "head:     \`${head_sha}\` (${head_sub:0:60})"
+            echo "runner:   $(nproc) vCPU, ${cpu}"
+            echo
+            echo '```'
+            critcmp $names
+            echo '```'
+          } | tee table.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload criterion data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: criterion-avg
+          path: |
+            crit
+            table.md
+          if-no-files-found: ignore
