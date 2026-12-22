@@ -121,7 +121,7 @@ jobs:
             echo "baseline = old \`i64\` accumulator + new benchmark, head = this branch."
             echo "Per-round ratios are the ABBA rounds in order; spread shows drift."
             echo
-            python3 ci/scripts/summarize_criterion.py
+            python3 head/ci/scripts/summarize_criterion.py
           } | tee table.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload criterion data
