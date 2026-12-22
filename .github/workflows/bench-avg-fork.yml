@@ -31,8 +31,11 @@ env:
   # `target/criterion` path so the uploaded artifact matches the workspace.
   CRITERION_HOME: ${{ github.workspace }}/target/criterion
   FILTER: "avg duration"
-  ROUNDS: "3"
-  WARM_UP: "2"
+  # Criterion's own 95% interval for a single measurement is already ~0.1-0.6%,
+  # so the uncertainty that matters is drift between rounds, which only more
+  # rounds can quantify. 5 ABBA rounds give 10 measurements per side.
+  ROUNDS: "5"
+  WARM_UP: "3"
   MEASURE: "3"
 
 jobs:
