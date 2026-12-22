@@ -27,8 +27,9 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   # Share one criterion directory across both checkouts so baselines can be
-  # compared by name (criterion 0.8 honours CRITERION_HOME).
-  CRITERION_HOME: ${{ github.workspace }}/crit
+  # compared by name (criterion 0.8 honours CRITERION_HOME). It must be the
+  # `target/criterion` path critcmp looks for from the workspace root.
+  CRITERION_HOME: ${{ github.workspace }}/target/criterion
   FILTER: "avg duration"
   ROUNDS: "3"
   WARM_UP: "2"
@@ -134,6 +135,6 @@ jobs:
         with:
           name: criterion-avg
           path: |
-            crit
+            target/criterion
             table.md
           if-no-files-found: ignore
