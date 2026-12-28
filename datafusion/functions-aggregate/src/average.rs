@@ -132,7 +132,9 @@ const AVG_SUM_HEADROOM_DIGITS: u8 = 13;
 /// Decimals widen to the narrowest decimal with [`AVG_SUM_HEADROOM_DIGITS`]
 /// digits of headroom. `Duration` accumulates in `Decimal128(38, 0)`: it stores
 /// `i64` ticks and has no wider native type, and 38 digits hold ~10^19 values
-/// of `i64::MAX` magnitude. Other types accumulate as themselves.
+/// of `i64::MAX` magnitude. `Decimal256(76, 0)` would only add the unreachable
+/// window between `10^38` and `i128::MAX`, at double the state width. Other
+/// types accumulate as themselves.
 fn avg_sum_data_type(data_type: &DataType) -> DataType {
     let (precision, scale, input_max_precision) = match data_type {
         DataType::Duration(_) => {
@@ -432,46 +434,31 @@ impl AggregateUDFImpl for Avg {
             }
 
             (Duration(time_unit), Duration(_result_unit)) => {
-                let sum_data_type = avg_sum_data_type(data_type);
-
-                match time_unit {
+                // Keeps per-group sums in `i64` until a group overflows; see
+                // `DurationGroupSums`.
+                let accumulator: Box<dyn GroupsAccumulator> = match time_unit {
                     TimeUnit::Second => {
-                        Ok(Box::new(AvgGroupsAccumulator::<
-                            DurationSecondType,
-                            _,
-                            Decimal128Type,
-                        >::new(
-                            &sum_data_type, args.return_type(), duration_avg
-                        )))
+                        Box::new(DurationAvgGroupsAccumulator::<DurationSecondType>::new(
+                            args.return_type(),
+                        ))
                     }
-                    TimeUnit::Millisecond => {
-                        Ok(Box::new(AvgGroupsAccumulator::<
-                            DurationMillisecondType,
-                            _,
-                            Decimal128Type,
-                        >::new(
-                            &sum_data_type, args.return_type(), duration_avg
-                        )))
-                    }
-                    TimeUnit::Microsecond => {
-                        Ok(Box::new(AvgGroupsAccumulator::<
-                            DurationMicrosecondType,
-                            _,
-                            Decimal128Type,
-                        >::new(
-                            &sum_data_type, args.return_type(), duration_avg
-                        )))
-                    }
-                    TimeUnit::Nanosecond => {
-                        Ok(Box::new(AvgGroupsAccumulator::<
-                            DurationNanosecondType,
-                            _,
-                            Decimal128Type,
-                        >::new(
-                            &sum_data_type, args.return_type(), duration_avg
-                        )))
-                    }
-                }
+                    TimeUnit::Millisecond => Box::new(DurationAvgGroupsAccumulator::<
+                        DurationMillisecondType,
+                    >::new(
+                        args.return_type()
+                    )),
+                    TimeUnit::Microsecond => Box::new(DurationAvgGroupsAccumulator::<
+                        DurationMicrosecondType,
+                    >::new(
+                        args.return_type()
+                    )),
+                    TimeUnit::Nanosecond => Box::new(DurationAvgGroupsAccumulator::<
+                        DurationNanosecondType,
+                    >::new(
+                        args.return_type()
+                    )),
+                };
+                Ok(accumulator)
             }
 
             _ => not_impl_err!(
@@ -887,9 +874,9 @@ struct DurationAvgAccumulator {
 
 /// Sums a batch of durations, widening to `i128`.
 ///
-/// A single Arrow batch cannot overflow `i128` (max batch size × `i64::MAX`
-/// < `i128::MAX`), so plain `+` is safe. The running total in the
-/// accumulator uses `checked_add` to guard the cross-batch bound.
+/// No per-element overflow check is needed: a single Arrow batch cannot
+/// overflow `i128` (max batch size × `i64::MAX` < `i128::MAX`). The running
+/// total in the accumulator is checked across batches instead.
 fn duration_sum<T>(values: &PrimitiveArray<T>) -> Option<i128>
 where
     T: ArrowPrimitiveType<Native = i64>,
@@ -1016,15 +1003,515 @@ fn sum_i64_to_i128_nulls(values: &[i64], nulls: &NullBuffer) -> i128 {
     total + fold_lanes(&lo, &hi)
 }
 
+/// Divides a summed tick count by the number of rows it covers.
+///
+/// The mean of `i64` values is itself an `i64`, so only the intermediate sum
+/// needs 128 bits and the quotient never overflows. The `i64` arm avoids the
+/// 128-bit division that otherwise dominates finalization.
 #[inline]
 fn duration_avg(sum: i128, count: u64) -> Result<i64> {
-    if let (Ok(s), Ok(c)) = (i64::try_from(sum), i64::try_from(count)) {
+    if let (Ok(sum), Ok(count)) = (i64::try_from(sum), i64::try_from(count)) {
         // `count > 0` for non-null groups, so `i64::MIN / -1` is unreachable
-        return Ok(s / c);
+        return Ok(sum / count);
     }
-    i64::try_from(sum / count as i128).map_err(|_| {
-        exec_datafusion_err!("avg(Duration) result is not representable as a duration")
-    })
+    Ok((sum / count as i128) as i64)
+}
+
+/// Per-group sums for `avg(Duration)`.
+///
+/// `i64` halves the state per group and keeps finalization in 64-bit division,
+/// which covers interval- and latency-scale data. The first group whose sum does
+/// not fit promotes the whole vector to `i128` and replays the rest of that
+/// batch, so the wide representation costs one extra pass once rather than a
+/// per-row branch forever.
+#[derive(Debug)]
+enum DurationGroupSums {
+    Narrow(Vec<i64>),
+    Wide(Vec<i128>),
+}
+
+impl DurationGroupSums {
+    fn resize(&mut self, total_num_groups: usize) {
+        match self {
+            Self::Narrow(sums) => sums.resize(total_num_groups, 0),
+            Self::Wide(sums) => sums.resize(total_num_groups, 0),
+        }
+    }
+
+    fn is_narrow(&self) -> bool {
+        matches!(self, Self::Narrow(_))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Narrow(sums) => sums.len(),
+            Self::Wide(sums) => sums.len(),
+        }
+    }
+
+    fn promote(&mut self) {
+        if let Self::Narrow(sums) = self {
+            *self = Self::Wide(sums.iter().map(|sum| i128::from(*sum)).collect());
+        }
+    }
+
+    fn get(&self, group_index: usize) -> i128 {
+        match self {
+            Self::Narrow(sums) => i128::from(sums[group_index]),
+            Self::Wide(sums) => sums[group_index],
+        }
+    }
+
+    fn take(&mut self, emit_to: EmitTo) -> Vec<i128> {
+        match self {
+            Self::Narrow(sums) => emit_to
+                .take_needed(sums)
+                .into_iter()
+                .map(i128::from)
+                .collect(),
+            Self::Wide(sums) => emit_to.take_needed(sums),
+        }
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Narrow(sums) => sums.capacity() * size_of::<i64>(),
+            Self::Wide(sums) => sums.capacity() * size_of::<i128>(),
+        }
+    }
+
+    /// Adds to a group, widening every sum first if `value` or the result does
+    /// not fit `i64`. Only used where a batch cannot be split by
+    /// representation.
+    fn add(&mut self, group_index: usize, value: i128) {
+        if let Self::Narrow(sums) = self {
+            // SAFETY: `group_index` is a group index below the resized length
+            let sum = unsafe { sums.get_unchecked_mut(group_index) };
+            if let Some(next) = i64::try_from(value)
+                .ok()
+                .and_then(|value| sum.checked_add(value))
+            {
+                *sum = next;
+                return;
+            }
+        }
+
+        self.promote();
+        let Self::Wide(sums) = self else {
+            unreachable!("promote leaves the sums wide")
+        };
+        // SAFETY: see above
+        let sum = unsafe { sums.get_unchecked_mut(group_index) };
+        *sum = sum.wrapping_add(value);
+    }
+}
+
+/// Invokes `f` for the rows of `values` an accumulator accepts, skipping the
+/// first `from` of them, so a widened pass can resume where a narrow one
+/// stopped.
+fn replay_from<T, F>(
+    values: &PrimitiveArray<T>,
+    group_indices: &[usize],
+    opt_filter: Option<&BooleanArray>,
+    from: usize,
+    mut f: F,
+) where
+    T: ArrowPrimitiveType,
+    F: FnMut(usize, T::Native),
+{
+    let mut accepted = 0;
+    for (row, &group_index) in group_indices.iter().enumerate() {
+        let filtered =
+            opt_filter.is_some_and(|filter| filter.is_null(row) || !filter.value(row));
+        if filtered || values.is_null(row) {
+            continue;
+        }
+        if accepted >= from {
+            f(group_index, values.value(row));
+        }
+        accepted += 1;
+    }
+}
+
+/// `GroupsAccumulator` for `avg(Duration)`.
+///
+/// Produces the same results and the same `Decimal128(38, 0)` state as
+/// [`AvgGroupsAccumulator`] with a decimal sum, but keeps the per-group sums in
+/// `i64` while they fit (see [`DurationGroupSums`]).
+struct DurationAvgGroupsAccumulator<I>
+where
+    I: ArrowPrimitiveType<Native = i64>,
+{
+    counts: Vec<u64>,
+    sums: DurationGroupSums,
+    null_state: NullState,
+    return_data_type: DataType,
+    _phantom: PhantomData<I>,
+}
+
+impl<I> DurationAvgGroupsAccumulator<I>
+where
+    I: ArrowPrimitiveType<Native = i64> + Send,
+{
+    fn new(return_data_type: &DataType) -> Self {
+        Self {
+            counts: Vec::new(),
+            sums: DurationGroupSums::Narrow(Vec::new()),
+            null_state: NullState::new(),
+            return_data_type: return_data_type.clone(),
+            _phantom: PhantomData,
+        }
+    }
+
+    fn evaluate_values(
+        &self,
+        counts: Vec<u64>,
+        sums: Vec<i128>,
+        nulls: Option<NullBuffer>,
+    ) -> Result<ArrayRef> {
+        if let Some(nulls) = &nulls {
+            assert_eq!(nulls.len(), sums.len());
+        }
+        assert_eq!(counts.len(), sums.len());
+
+        // Groups that never saw a value have `count == 0`, so their average is
+        // left at the default and masked out below rather than divided by zero.
+        let averages: Vec<i64> = match &nulls {
+            Some(nulls) if nulls.null_count() > 0 => sums
+                .into_iter()
+                .zip(counts)
+                .zip(nulls.iter())
+                .map(|((sum, count), valid)| {
+                    if valid {
+                        duration_avg(sum, count)
+                    } else {
+                        Ok(0)
+                    }
+                })
+                .collect::<Result<Vec<_>>>()?,
+            _ => sums
+                .into_iter()
+                .zip(counts)
+                .map(|(sum, count)| duration_avg(sum, count))
+                .collect::<Result<Vec<_>>>()?,
+        };
+
+        // Every `Duration` unit is `i64`-backed, but arrow validates the logical
+        // type on construction, so build the unit the aggregate returns.
+        let array: ArrayRef = match &self.return_data_type {
+            DataType::Duration(TimeUnit::Second) => Arc::new(PrimitiveArray::<
+                DurationSecondType,
+            >::new(
+                averages.into(), nulls
+            )),
+            DataType::Duration(TimeUnit::Millisecond) => {
+                Arc::new(PrimitiveArray::<DurationMillisecondType>::new(
+                    averages.into(),
+                    nulls,
+                ))
+            }
+            DataType::Duration(TimeUnit::Microsecond) => {
+                Arc::new(PrimitiveArray::<DurationMicrosecondType>::new(
+                    averages.into(),
+                    nulls,
+                ))
+            }
+            DataType::Duration(TimeUnit::Nanosecond) => {
+                Arc::new(PrimitiveArray::<DurationNanosecondType>::new(
+                    averages.into(),
+                    nulls,
+                ))
+            }
+            data_type => {
+                unreachable!("avg(Duration) returns a duration, got {data_type}")
+            }
+        };
+        Ok(array)
+    }
+
+    fn state_values(
+        &self,
+        counts: Vec<u64>,
+        sums: Vec<i128>,
+        nulls: Option<NullBuffer>,
+    ) -> Vec<ArrayRef> {
+        let counts = UInt64Array::new(counts.into(), nulls.clone());
+        let sums = PrimitiveArray::<Decimal128Type>::new(sums.into(), nulls)
+            .with_data_type(DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0));
+        vec![Arc::new(counts), Arc::new(sums)]
+    }
+}
+
+impl<I> GroupsAccumulator for DurationAvgGroupsAccumulator<I>
+where
+    I: ArrowPrimitiveType<Native = i64> + Send,
+{
+    fn update_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        opt_filter: Option<&BooleanArray>,
+        total_num_groups: usize,
+    ) -> Result<()> {
+        assert_eq!(values.len(), 1, "single argument to update_batch");
+        let values = values[0].as_primitive::<I>();
+
+        self.counts.resize(total_num_groups, 0);
+
+        // The representation is chosen once per batch so the row loop touches a
+        // plain slice instead of re-checking the enum (and its `promote` no-op)
+        // for every value.
+        if self.sums.is_narrow() {
+            self.sums.resize(total_num_groups);
+            let DurationGroupSums::Narrow(sums) = &mut self.sums else {
+                unreachable!("checked above")
+            };
+            let counts = &mut self.counts;
+
+            // Count every accepted row, but stop adding to the narrow sums at
+            // the first row that does not fit; the rows after it are replayed
+            // once the sums are widened.
+            let mut overflow_at = None;
+            let mut accepted = 0usize;
+            self.null_state.accumulate(
+                group_indices,
+                values,
+                opt_filter,
+                total_num_groups,
+                |group_index, value| {
+                    let row = accepted;
+                    accepted += 1;
+                    // SAFETY: `NullState::accumulate` yields indices below the
+                    // `total_num_groups` both vectors were resized to
+                    unsafe {
+                        *counts.get_unchecked_mut(group_index) += 1;
+                    }
+                    if overflow_at.is_none() {
+                        // SAFETY: see above
+                        let sum = unsafe { sums.get_unchecked_mut(group_index) };
+                        match sum.checked_add(value) {
+                            Some(next) => *sum = next,
+                            None => overflow_at = Some(row),
+                        }
+                    }
+                },
+            );
+
+            if let Some(from) = overflow_at {
+                self.sums.promote();
+                replay_from(values, group_indices, opt_filter, from, |gi, value| {
+                    self.sums.add(gi, i128::from(value));
+                });
+            }
+            return Ok(());
+        }
+
+        self.sums.resize(total_num_groups);
+        let DurationGroupSums::Wide(sums) = &mut self.sums else {
+            unreachable!("not narrow")
+        };
+        let counts = &mut self.counts;
+        self.null_state.accumulate(
+            group_indices,
+            values,
+            opt_filter,
+            total_num_groups,
+            |group_index, value| {
+                // SAFETY: see above
+                unsafe {
+                    *counts.get_unchecked_mut(group_index) += 1;
+                    let sum = sums.get_unchecked_mut(group_index);
+                    *sum = sum.wrapping_add(i128::from(value));
+                }
+            },
+        );
+
+        Ok(())
+    }
+
+    fn evaluate(&mut self, emit_to: EmitTo) -> Result<ArrayRef> {
+        let counts = emit_to.take_needed(&mut self.counts);
+        let sums = self.sums.take(emit_to);
+        let nulls = self.null_state.build(emit_to);
+        self.evaluate_values(counts, sums, nulls)
+    }
+
+    fn evaluate_preserving(&mut self, selection: GroupSelection<'_>) -> Result<ArrayRef> {
+        debug_assert_eq!(self.counts.len(), self.sums.len());
+        selection.validate_num_groups(self.counts.len())?;
+        let counts = selection.iter().map(|index| self.counts[index]).collect();
+        let sums = selection.iter().map(|index| self.sums.get(index)).collect();
+        let nulls = self.null_state.build_preserving(selection)?;
+        self.evaluate_values(counts, sums, nulls)
+    }
+
+    fn supports_evaluate_preserving(&self) -> bool {
+        true
+    }
+
+    fn state(&mut self, emit_to: EmitTo) -> Result<Vec<ArrayRef>> {
+        let nulls = self.null_state.build(emit_to);
+        let counts = emit_to.take_needed(&mut self.counts);
+        let sums = self.sums.take(emit_to);
+        Ok(self.state_values(counts, sums, nulls))
+    }
+
+    fn state_preserving(
+        &mut self,
+        selection: GroupSelection<'_>,
+    ) -> Result<Vec<ArrayRef>> {
+        debug_assert_eq!(self.counts.len(), self.sums.len());
+        selection.validate_num_groups(self.counts.len())?;
+        let counts = selection.iter().map(|index| self.counts[index]).collect();
+        let sums = selection.iter().map(|index| self.sums.get(index)).collect();
+        let nulls = self.null_state.build_preserving(selection)?;
+        Ok(self.state_values(counts, sums, nulls))
+    }
+
+    fn supports_state_preserving(&self) -> bool {
+        true
+    }
+
+    fn merge_batch(
+        &mut self,
+        values: &[ArrayRef],
+        group_indices: &[usize],
+        total_num_groups: usize,
+    ) -> Result<()> {
+        assert_eq!(values.len(), 2, "two arguments to merge_batch");
+        // first batch is counts, second is partial sums
+        let partial_counts = values[0].as_primitive::<UInt64Type>();
+        let partial_sums = values[1].as_primitive::<Decimal128Type>();
+
+        self.counts.resize(total_num_groups, 0);
+        self.sums.resize(total_num_groups);
+
+        // The counts and sums of one partial state carry the same nulls, so the
+        // counts pass registers the groups once and the sums then skip the
+        // shared null mask directly instead of repeating the per-row group and
+        // null bookkeeping.
+        let same_nulls = match (partial_counts.nulls(), partial_sums.nulls()) {
+            (None, None) => true,
+            (Some(counts), Some(sums)) => counts.inner() == sums.inner(),
+            _ => false,
+        };
+
+        self.null_state.accumulate(
+            group_indices,
+            partial_counts,
+            None,
+            total_num_groups,
+            |group_index, partial_count| {
+                // SAFETY: see `update_batch`
+                unsafe {
+                    *self.counts.get_unchecked_mut(group_index) += partial_count;
+                }
+            },
+        );
+
+        if !same_nulls {
+            self.null_state.accumulate(
+                group_indices,
+                partial_sums,
+                None,
+                total_num_groups,
+                |group_index, partial_sum| self.sums.add(group_index, partial_sum),
+            );
+            return Ok(());
+        }
+
+        // A partial sum that does not fit `i64` means its group already
+        // overflowed, so pick the wide representation before doing any narrow
+        // work rather than widening mid-batch and replaying.
+        if self.sums.is_narrow()
+            && partial_sums
+                .values()
+                .iter()
+                .any(|sum| i64::try_from(*sum).is_err())
+        {
+            self.sums.promote();
+        }
+        self.sums.resize(total_num_groups);
+
+        if let DurationGroupSums::Wide(sums) = &mut self.sums {
+            for (&group_index, partial_sum) in
+                group_indices.iter().zip(partial_sums.iter())
+            {
+                if let Some(partial_sum) = partial_sum {
+                    // SAFETY: group indices are below `total_num_groups`
+                    let sum = unsafe { sums.get_unchecked_mut(group_index) };
+                    *sum = sum.wrapping_add(partial_sum);
+                }
+            }
+            return Ok(());
+        }
+
+        let DurationGroupSums::Narrow(sums) = &mut self.sums else {
+            unreachable!("handled above")
+        };
+        let mut overflow_at = None;
+        let mut accepted = 0usize;
+        for (&group_index, partial_sum) in group_indices.iter().zip(partial_sums.iter()) {
+            let Some(partial_sum) = partial_sum else {
+                continue;
+            };
+            let row = accepted;
+            accepted += 1;
+            if overflow_at.is_some() {
+                continue;
+            }
+            // The scan above ruled out values that do not fit `i64`.
+            debug_assert!(i64::try_from(partial_sum).is_ok());
+            // SAFETY: see above
+            let sum = unsafe { sums.get_unchecked_mut(group_index) };
+            match sum.checked_add(partial_sum as i64) {
+                Some(next) => *sum = next,
+                None => overflow_at = Some(row),
+            }
+        }
+
+        if let Some(from) = overflow_at {
+            self.sums.promote();
+            replay_from(partial_sums, group_indices, None, from, |gi, value| {
+                self.sums.add(gi, value);
+            });
+        }
+
+        Ok(())
+    }
+
+    fn convert_to_state(
+        &self,
+        values: &[ArrayRef],
+        opt_filter: Option<&BooleanArray>,
+    ) -> Result<Vec<ArrayRef>> {
+        let values = values[0].as_primitive::<I>();
+        // Values under null slots are widened too rather than branching per
+        // element; `set_nulls` below masks them out again.
+        let sums: Vec<i128> = values
+            .values()
+            .iter()
+            .map(|value| i128::from(*value))
+            .collect();
+        let sums =
+            PrimitiveArray::<Decimal128Type>::new(sums.into(), values.nulls().cloned())
+                .with_data_type(DataType::Decimal128(DECIMAL128_MAX_PRECISION, 0));
+        let counts = UInt64Array::from_value(1, sums.len());
+
+        let nulls = filtered_null_mask(opt_filter, &sums);
+
+        // set nulls on the arrays
+        let counts = set_nulls(counts, nulls.clone());
+        let sums = set_nulls(sums, nulls);
+
+        Ok(vec![Arc::new(counts) as ArrayRef, Arc::new(sums)])
+    }
+
+    fn size(&self) -> usize {
+        self.counts.capacity() * size_of::<u64>()
+            + self.sums.size()
+            + self.null_state.size()
+    }
 }
 
 /// Sums the partial `Decimal128(38, 0)` sums of an `avg(Duration)` state array.
@@ -1379,8 +1866,18 @@ where
         // first batch is counts, second is partial sums
         let partial_counts = values[0].as_primitive::<UInt64Type>();
         let partial_sums = values[1].as_primitive::<S>();
-        // update counts with partial counts
         self.counts.resize(total_num_groups, 0);
+        self.sums.resize(total_num_groups, S::default_value());
+
+        // Both arrays of one partial state carry the same nulls, so the counts
+        // pass registers the groups once and the sums then read the shared null
+        // mask directly instead of repeating the per-row group bookkeeping.
+        let same_nulls = match (partial_counts.nulls(), partial_sums.nulls()) {
+            (None, None) => true,
+            (Some(counts), Some(sums)) => counts.inner() == sums.inner(),
+            _ => false,
+        };
+
         self.null_state.accumulate(
             group_indices,
             partial_counts,
@@ -1393,19 +1890,28 @@ where
             },
         );
 
-        // update sums
-        self.sums.resize(total_num_groups, S::default_value());
-        self.null_state.accumulate(
-            group_indices,
-            partial_sums,
-            None,
-            total_num_groups,
-            |group_index, new_value: <S as ArrowPrimitiveType>::Native| {
+        if same_nulls {
+            for (index, partial_sum) in partial_sums.iter().enumerate() {
+                let Some(partial_sum) = partial_sum else {
+                    continue;
+                };
                 // SAFETY: group_index is guaranteed to be in bounds
-                let sum = unsafe { self.sums.get_unchecked_mut(group_index) };
-                *sum = add_avg_sum::<S, S>(*sum, new_value);
-            },
-        );
+                let sum = unsafe { self.sums.get_unchecked_mut(group_indices[index]) };
+                *sum = add_avg_sum::<S, S>(*sum, partial_sum);
+            }
+        } else {
+            self.null_state.accumulate(
+                group_indices,
+                partial_sums,
+                None,
+                total_num_groups,
+                |group_index, new_value: <S as ArrowPrimitiveType>::Native| {
+                    // SAFETY: group_index is guaranteed to be in bounds
+                    let sum = unsafe { self.sums.get_unchecked_mut(group_index) };
+                    *sum = add_avg_sum::<S, S>(*sum, new_value);
+                },
+            );
+        }
 
         Ok(())
     }
@@ -1416,10 +1922,10 @@ where
         opt_filter: Option<&BooleanArray>,
     ) -> Result<Vec<ArrayRef>> {
         // When the sum type equals the input type (`I == S`: `Float64`,
-        // `Duration`, `Decimal256`, and any decimal whose precision already
-        // leaves [`avg_sum_data_type`] enough headroom) the input is already a
-        // valid sum array and is reused as is; the downcast is by Rust type, so
-        // it succeeds even when precision differs. Otherwise every value is
+        // `Decimal256`, and any decimal whose precision already leaves
+        // [`avg_sum_data_type`] enough headroom) the input is already a valid
+        // sum array and is reused as is; the downcast is by Rust type, so it
+        // succeeds even when precision differs. Otherwise every value is
         // widened.
         let sums = match values[0].as_any().downcast_ref::<PrimitiveArray<S>>() {
             Some(sums) => sums.clone().with_data_type(self.sum_data_type.clone()),
@@ -1897,6 +2403,88 @@ mod tests {
         assert_eq!(
             ScalarValue::try_from_array(result.as_ref(), 0)?,
             ScalarValue::DurationSecond(Some(i64::MAX))
+        );
+
+        Ok(())
+    }
+
+    /// Group sums start narrow and are widened (and the rest of the batch
+    /// replayed) mid-batch, so the result must match a naive per-group sum.
+    #[test]
+    fn avg_duration_groups_promote_mid_batch() -> Result<()> {
+        const GROUPS: usize = 4;
+        let input_type = DataType::Duration(TimeUnit::Nanosecond);
+        let return_type = DataType::Duration(TimeUnit::Nanosecond);
+        let mut acc = avg_groups_accumulator(&input_type, &return_type)?;
+
+        // The first row per group fits in `i64`; the second overflows, so the
+        // accumulator widens and replays the remaining rows.
+        let mut values: Vec<i64> = vec![i64::MAX; GROUPS];
+        values.extend([i64::MAX; GROUPS]);
+        values.extend([7, 11, 13, 17]);
+        let indices: Vec<usize> = (0..values.len()).map(|i| i % GROUPS).collect();
+        let array: ArrayRef = Arc::new(DurationNanosecondArray::from(values.clone()));
+        acc.update_batch(std::slice::from_ref(&array), &indices, None, GROUPS)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        for group in 0..GROUPS {
+            let mut sum = 0i128;
+            let mut count = 0i128;
+            for (value, index) in values.iter().zip(&indices) {
+                if *index == group {
+                    sum += i128::from(*value);
+                    count += 1;
+                }
+            }
+            let expected = (sum / count) as i64;
+            assert_eq!(
+                ScalarValue::try_from_array(result.as_ref(), group)?,
+                ScalarValue::DurationNanosecond(Some(expected)),
+                "group {group}"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// A partial sum wider than `i64` promotes the target mid-merge, and the
+    /// state stays `Decimal128(38, 0)` afterwards.
+    #[test]
+    fn avg_duration_groups_merge_promotes() -> Result<()> {
+        const GROUPS: usize = 2;
+        let input_type = DataType::Duration(TimeUnit::Nanosecond);
+        let return_type = DataType::Duration(TimeUnit::Nanosecond);
+        let mut acc = avg_groups_accumulator(&input_type, &return_type)?;
+
+        let counts: ArrayRef = Arc::new(UInt64Array::from(vec![2u64, 2]));
+        let sums: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(i64::MAX as i128 * 2), Some(10)])
+                .with_precision_and_scale(DECIMAL128_MAX_PRECISION, 0)?,
+        );
+        acc.merge_batch(&[counts, sums], &[0, 1], GROUPS)?;
+
+        let result = acc.evaluate(EmitTo::All)?;
+        assert_eq!(
+            ScalarValue::try_from_array(result.as_ref(), 0)?,
+            ScalarValue::DurationNanosecond(Some(i64::MAX))
+        );
+        assert_eq!(
+            ScalarValue::try_from_array(result.as_ref(), 1)?,
+            ScalarValue::DurationNanosecond(Some(5))
+        );
+
+        // The widened sums still serialize as the documented state type.
+        let mut promoted = avg_groups_accumulator(&input_type, &return_type)?;
+        let counts: ArrayRef = Arc::new(UInt64Array::from(vec![2u64]));
+        let sums: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(i64::MAX as i128 * 2)])
+                .with_precision_and_scale(DECIMAL128_MAX_PRECISION, 0)?,
+        );
+        promoted.merge_batch(&[counts, sums], &[0], 1)?;
+        let state = promoted.state(EmitTo::All)?;
+        assert_eq!(
+            ScalarValue::try_from_array(state[1].as_ref(), 0)?,
+            ScalarValue::Decimal128(Some(i64::MAX as i128 * 2), 38, 0)
         );
 
         Ok(())
