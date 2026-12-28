@@ -125,7 +125,7 @@ jobs:
             echo "head:     \`${head_sha}\` (${head_sub:0:60})"
             echo "runner:   $(nproc) vCPU, ${cpu}"
             echo
-            echo "baseline = old \`i64\` accumulator + new benchmark, head = this branch."
+            echo "baseline = this branch's \`bench:\` commit, head = branch tip."
             echo "Per-round ratios are the ABBA rounds in order; spread shows drift."
             echo
             python3 head/ci/scripts/summarize_criterion.py
