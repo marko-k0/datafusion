@@ -33,10 +33,12 @@ env:
   FILTER: "avg duration"
   # Criterion's own 95% interval for a single measurement is already ~0.1-0.6%,
   # so the uncertainty that matters is drift between rounds, which only more
-  # rounds can quantify. 5 ABBA rounds give 10 measurements per side.
-  ROUNDS: "5"
+  # rounds can quantify. 9 ABBA rounds give 18 measurements per side, and a
+  # longer measurement window shrinks the per-round interval that the round
+  # ratios are computed from.
+  ROUNDS: "9"
   WARM_UP: "3"
-  MEASURE: "3"
+  MEASURE: "5"
 
 jobs:
   ab:
