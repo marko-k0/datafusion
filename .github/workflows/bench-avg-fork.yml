@@ -53,7 +53,10 @@ jobs:
         id: base
         run: |
           set -euo pipefail
-          base=$(git -C head log -1 --format=%H --grep='^bench:' )
+          # Match the commit *subject*, not any line of the body: a body line
+          # starting with `bench:` made `--grep='^bench:'` resolve to the tip's
+          # parent and silently compare the branch against itself.
+          base=$(git -C head log --format='%H %s' | awk '$2 == "bench:" { print $1; exit }')
           if [ -z "${base:-}" ]; then
             echo "no 'bench: ...' commit found in history" >&2
             exit 1
